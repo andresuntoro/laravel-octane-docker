@@ -1,0 +1,175 @@
+name: Build & push Docker images
+
+# Pola tag: <versi>/Dockerfile.swoole          -> octane-base:<versi>-swoole
+#           <versi>/Dockerfile.<distro>.swoole -> octane-<distro>-base:<versi>-swoole
+#
+# Tiap image di-build native untuk amd64 dan arm64, lalu digabung ke satu tag.
+# Tag di Docker Hub baru berubah kalau kedua arsitektur lolos test.
+
+on:
+  push:
+    branches: [master, main]
+    paths: ["8.*/Dockerfile*.swoole"]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Versi PHP (contoh: 8.3), atau all untuk semua"
+        required: true
+        default: "8.3"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  NAMESPACE: andresuntoro
+
+jobs:
+  detect:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.list.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Tentukan Dockerfile yang perlu di-build
+        id: list
+        env:
+          EVENT: ${{ github.event_name }}
+          VERSION: ${{ inputs.version }}
+          BEFORE: ${{ github.event.before }}
+        run: |
+          if [ "$EVENT" = "workflow_dispatch" ]; then
+            files=$(git ls-files)
+            if [ "$VERSION" != "all" ]; then
+              files=$(awk -v p="$VERSION/" 'index($0, p) == 1' <<< "$files")
+            fi
+          elif git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
+            files=$(git diff --name-only --diff-filter=d "$BEFORE" HEAD)
+          else
+            # Push pertama atau force push: hanya lihat commit terakhir
+            files=$(git show --format= --name-only --diff-filter=d HEAD)
+          fi
+
+          matrix=$(jq -Rnc '[inputs
+            | capture("^(?<version>[0-9]+\\.[0-9]+)/Dockerfile(\\.(?<distro>[a-z0-9]+))?\\.swoole$")
+            | {
+                file: "\(.version)/Dockerfile\(if .distro then "." + .distro else "" end).swoole",
+                repo: "octane-\(if .distro then .distro + "-" else "" end)base",
+                tag: "\(.version)-swoole"
+              }]' <<< "$files")
+
+          echo "$matrix"
+          if [ "$EVENT" = "workflow_dispatch" ] && [ "$matrix" = "[]" ]; then
+            echo "::error::Tidak ada Dockerfile untuk versi $VERSION"
+            exit 1
+          fi
+          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: detect
+    if: needs.detect.outputs.matrix != '[]'
+    name: ${{ matrix.target.repo }}:${{ matrix.target.tag }} (${{ matrix.arch }})
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        target: ${{ fromJSON(needs.detect.outputs.matrix) }}
+        arch: [amd64, arm64]
+    env:
+      FILE: ${{ matrix.target.file }}
+      REPO: ${{ matrix.target.repo }}
+      ARCH: ${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Login Docker Hub
+        uses: docker/login-action@v4
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Siapkan buildx
+        uses: docker/setup-buildx-action@v4
+
+      # Dikirim tanpa tag, jadi belum terlihat oleh pengguna image
+      - name: Build
+        id: build
+        run: |
+          docker buildx build --pull --platform "linux/$ARCH" \
+            --output "type=image,name=$NAMESPACE/$REPO,push-by-digest=true,name-canonical=true,push=true" \
+            --metadata-file "$RUNNER_TEMP/metadata.json" \
+            -f "$FILE" "$(dirname "$FILE")"
+          digest=$(jq -er '."containerimage.digest"' "$RUNNER_TEMP/metadata.json")
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+
+      - name: Test versi PHP, ekstensi, dan composer
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          docker run --rm -e EXPECTED="${FILE%%/*}" "$NAMESPACE/$REPO@$DIGEST" php -r '
+            $fail = [];
+            if (PHP_MAJOR_VERSION . "." . PHP_MINOR_VERSION !== getenv("EXPECTED")) $fail[] = "PHP " . PHP_VERSION;
+            foreach (["bcmath", "gd", "exif", "pcntl", "intl", "zip", "pdo_mysql", "gmp", "Zend OPcache", "redis", "swoole"] as $ext)
+              if (!extension_loaded($ext)) $fail[] = $ext;
+            echo $fail ? "GAGAL: " . implode(", ", $fail) : "OK PHP " . PHP_VERSION . " " . php_uname("m"), PHP_EOL;
+            exit($fail ? 1 : 0);'
+          docker run --rm "$NAMESPACE/$REPO@$DIGEST" composer --version
+          mkdir -p "$RUNNER_TEMP/digests"
+          echo "$DIGEST" > "$RUNNER_TEMP/digests/$ARCH"
+
+      - name: Simpan digest
+        uses: actions/upload-artifact@v7
+        with:
+          name: digest-${{ matrix.target.repo }}-${{ matrix.target.tag }}-${{ matrix.arch }}
+          path: ${{ runner.temp }}/digests/${{ matrix.arch }}
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 1
+
+  publish:
+    needs: [detect, build]
+    # Tetap jalan walau image lain gagal; image yang tidak lengkap ditolak di bawah
+    if: ${{ !cancelled() && needs.detect.result == 'success' && needs.detect.outputs.matrix != '[]' }}
+    name: Publish ${{ matrix.target.repo }}:${{ matrix.target.tag }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        target: ${{ fromJSON(needs.detect.outputs.matrix) }}
+    env:
+      REPO: ${{ matrix.target.repo }}
+      TAG: ${{ matrix.target.tag }}
+    steps:
+      - name: Ambil digest
+        uses: actions/download-artifact@v8
+        with:
+          pattern: digest-${{ matrix.target.repo }}-${{ matrix.target.tag }}-*
+          path: ${{ runner.temp }}/digests
+          merge-multiple: true
+
+      - name: Login Docker Hub
+        uses: docker/login-action@v4
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Gabungkan amd64 dan arm64 ke satu tag
+        run: |
+          sources=()
+          for arch in amd64 arm64; do
+            if [ ! -s "$RUNNER_TEMP/digests/$arch" ]; then
+              echo "::error::Build $arch gagal, $REPO:$TAG tidak diperbarui"
+              exit 1
+            fi
+            sources+=("$NAMESPACE/$REPO@$(cat "$RUNNER_TEMP/digests/$arch")")
+          done
+          docker buildx imagetools create -t "$NAMESPACE/$REPO:$TAG" "${sources[@]}"
+          docker buildx imagetools inspect "$NAMESPACE/$REPO:$TAG"
