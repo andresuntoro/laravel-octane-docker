@@ -17,6 +17,7 @@ PHP CLI base images with Swoole, Redis, and Composer preinstalled, ready for [La
 | Tag | Alpine | Bookworm | Trixie | Architectures |
 |---|:---:|:---:|:---:|---|
 | `8.3-swoole` | ✅ | ✅ | ✅ | amd64, arm64 |
+| `8.2-swoole` | ✅ | ✅ | ✅ | amd64, arm64 |
 
 Tags are updated in place when a new PHP patch release is picked up. To stay on an exact build, pin the image by digest.
 
