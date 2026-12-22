@@ -3,7 +3,7 @@ FROM php:8.3.38-alpine
 ENV BUILD_EXT_LIBS="musl-dev libffi-dev libzip-dev libpng-dev icu-dev gmp-dev brotli-dev"
 ENV EXT_LIBS="libzip libpng icu gmp"
 
-RUN apk update && pecl channel-update pecl.php.net
+RUN apk update && apk upgrade --no-cache && pecl channel-update pecl.php.net
 
 RUN apk add --no-cache --virtual builddeps $PHPIZE_DEPS $BUILD_EXT_LIBS && \
 	docker-php-ext-install bcmath gd exif pcntl intl zip pdo_mysql gmp opcache && \
