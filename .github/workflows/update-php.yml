@@ -1,0 +1,102 @@
+name: Update PHP version
+
+# Tiap 3 jam cek patch PHP terbaru untuk setiap folder versi (8.2, 8.3, ...),
+# ubah baris FROM, commit, lalu jalankan build.yml. Tidak pernah pindah versi minor.
+# Folder yang FROM-nya bukan php:<x.y.z>-<varian> dilewati.
+
+on:
+  schedule:
+    - cron: "17 */3 * * *" # tiap 3 jam
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: update-php
+  cancel-in-progress: false
+
+jobs:
+  update:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Perbarui FROM dan commit
+        id: update
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          updated=""
+
+          for dir in [0-9]*.[0-9]*/; do
+            minor=${dir%/}
+            from=$(grep -h '^FROM ' "$minor"/Dockerfile*.swoole | sed -nE "s/^FROM php:(${minor//./\\.}\.[0-9]+)-([a-z0-9.]+)[[:space:]]*$/\1 \2/p")
+            if [ -z "$from" ]; then
+              echo "$minor: dilewati, tidak memakai image php resmi"
+              continue
+            fi
+            oldest=$(cut -d' ' -f1 <<< "$from" | sort -V | head -n1)
+            newest=$(cut -d' ' -f1 <<< "$from" | sort -V | tail -n1)
+            variants=$(cut -d' ' -f2 <<< "$from" | sort -u | jq -Rnc '[inputs]')
+
+            # Patch terbaru yang sudah tersedia di semua varian untuk amd64 dan arm64
+            latest=$(curl -fsSL --retry 3 --max-time 30 \
+              "https://hub.docker.com/v2/repositories/library/php/tags?page_size=100&name=$minor." |
+              jq -r --arg minor "$minor" --argjson variants "$variants" '
+                [.results[] | select(([.images[].architecture] | contains(["amd64"]) and contains(["arm64"]))) | .name] as $tags
+                | [$tags[] | split("-")[0] | select(startswith($minor + ".")) | select(test("^[0-9]+\\.[0-9]+\\.[0-9]+$"))]
+                | unique
+                | map(select(. as $v | $variants | all(. as $x | $tags | index($v + "-" + $x) != null)))
+                | max_by(split(".") | map(tonumber)) // empty')
+
+            if [ -z "$latest" ]; then
+              echo "::error::$minor: versi terbaru tidak ditemukan di Docker Hub"
+              exit 1
+            fi
+            if [ "$latest" = "$oldest" ] || [ "$(printf '%s\n' "$newest" "$latest" | sort -V | tail -n1)" != "$latest" ]; then
+              echo "$minor: sudah terbaru ($newest)"
+              continue
+            fi
+
+            sed -i -E "s/^FROM php:${minor//./\\.}\.[0-9]+-/FROM php:$latest-/" "$minor"/Dockerfile*.swoole
+            git add "$minor"
+            git commit -qm "Update PHP $oldest to $latest"
+            echo "$minor: $oldest -> $latest"
+            updated="$updated $minor"
+          done
+
+          if [ -n "$updated" ]; then
+            git push
+          fi
+          echo "versions=$updated" >> "$GITHUB_OUTPUT"
+
+      # Commit dengan token bawaan tidak memicu workflow lain, jadi build.yml dipanggil langsung.
+      # Ditunggu satu per satu supaya build yang gagal ikut menggagalkan workflow ini.
+      - name: Jalankan build.yml
+        if: steps.update.outputs.versions != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSIONS: ${{ steps.update.outputs.versions }}
+        run: |
+          failed=0
+          for version in $VERSIONS; do
+            run_id=$(gh api -X POST "repos/$GITHUB_REPOSITORY/actions/workflows/build.yml/dispatches" \
+              -f ref="$GITHUB_REF_NAME" -f "inputs[version]=$version" -F return_run_details=true \
+              --jq .workflow_run_id)
+            echo "$version: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$run_id"
+
+            conclusion=""
+            while [ -z "$conclusion" ]; do
+              sleep "${POLL_SECONDS:-30}"
+              conclusion=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run_id" --jq '.conclusion // empty') || conclusion=""
+            done
+            echo "$version: $conclusion"
+            if [ "$conclusion" != "success" ]; then
+              echo "::error::Build $version gagal ($conclusion)"
+              failed=1
+            fi
+          done
+          exit "$failed"

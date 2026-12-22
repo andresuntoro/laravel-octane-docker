@@ -1,0 +1,101 @@
+name: Update OS packages
+
+# Tiap hari cek paket Alpine/Debian di image yang sudah terbit di Docker Hub.
+# Kalau ada paket yang bisa di-update, build ulang versi PHP itu lewat build.yml.
+# Butuh "apk upgrade" / "apt-get upgrade" di Dockerfile; tanpa itu build berulang tiap hari.
+
+on:
+  schedule:
+    - cron: "47 20 * * *" # 03:47 WIB
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: write
+
+# Grup yang sama dengan update-php.yml supaya keduanya tidak memicu build bersamaan
+concurrency:
+  group: update-php
+  cancel-in-progress: false
+
+env:
+  NAMESPACE: andresuntoro
+
+jobs:
+  update:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Cek paket OS di image yang sudah terbit
+        id: check
+        run: |
+          outdated=""
+          failed=0
+
+          for file in [0-9]*.[0-9]*/Dockerfile*.swoole; do
+            version=${file%%/*}
+            distro=$(sed -nE 's#^.*/Dockerfile\.([a-z0-9]+)\.swoole$#\1#p' <<< "$file")
+            image="$NAMESPACE/octane-${distro:+$distro-}base:$version-swoole"
+
+            # Hanya simulasi, image yang sudah terbit tidak diubah
+            if ! result=$(docker run --rm --pull always -q "$image" sh -c '
+              set -e
+              if command -v apk >/dev/null; then
+                apk update -q
+                apk upgrade --simulate
+              else
+                apt-get update -qq -o APT::Update::Error-Mode=any
+                apt-get -s upgrade
+              fi'); then
+              echo "::error::$image: gagal dicek"
+              failed=1
+              continue
+            fi
+
+            packages=$(grep -E '^(Inst |\([ 0-9]+/[0-9]+\) Upgrading )' <<< "$result" || true)
+            if [ -z "$packages" ]; then
+              echo "$image: sudah terbaru"
+              continue
+            fi
+            echo "$image: ada update"
+            echo "$packages"
+            case " $outdated " in
+              *" $version "*) ;;
+              *) outdated="$outdated $version" ;;
+            esac
+          done
+
+          echo "versions=$outdated" >> "$GITHUB_OUTPUT"
+          echo "failed=$failed" >> "$GITHUB_OUTPUT"
+
+      - name: Jalankan build.yml
+        if: steps.check.outputs.versions != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSIONS: ${{ steps.check.outputs.versions }}
+        run: |
+          failed=0
+          for version in $VERSIONS; do
+            run_id=$(gh api -X POST "repos/$GITHUB_REPOSITORY/actions/workflows/build.yml/dispatches" \
+              -f ref="$GITHUB_REF_NAME" -f "inputs[version]=$version" -F return_run_details=true \
+              --jq .workflow_run_id)
+            echo "$version: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$run_id"
+
+            conclusion=""
+            while [ -z "$conclusion" ]; do
+              sleep 30
+              conclusion=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run_id" --jq '.conclusion // empty') || conclusion=""
+            done
+            echo "$version: $conclusion"
+            if [ "$conclusion" != "success" ]; then
+              echo "::error::Build $version gagal ($conclusion)"
+              failed=1
+            fi
+          done
+          exit "$failed"
+
+      - name: Tandai gagal kalau ada image yang tidak bisa dicek
+        if: always() && steps.check.outputs.failed == '1'
+        run: exit 1
