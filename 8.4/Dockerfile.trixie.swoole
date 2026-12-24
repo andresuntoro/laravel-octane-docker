@@ -1,0 +1,31 @@
+FROM php:8.4.29-trixie
+
+# Untuk build PHP GD (Dua awal mandatory) : libzip-dev libpng-dev libwebp-dev libjpeg-dev libxpm-dev libfreetype-dev libavif-dev
+# Untuk build PHP GMP : libgmp-dev
+# Untuk build PHP OCTANE : libbrotli-dev
+# Untuk build PHP PDO PGSQL : libpq-dev
+# Untuk build PHP imagick-3.8.0 : libmagickwand-dev
+
+ENV BUILD_EXT_LIBS="libffi-dev libzip-dev libpng-dev libwebp-dev libjpeg-dev libfreetype-dev libavif-dev libpq-dev libicu-dev libgmp-dev libbrotli-dev"
+# Tidak perlu digunakan Jika tidak auto-remove Debian trixie
+ENV EXT_LIBS="libffi8 libzip5 libpng16-16 libwebp7 libjpeg62-turbo libfreetype6 libavif16 libpq5 libicu76 libgmp10 libbrotli1"
+
+RUN apt-get update && apt-get upgrade -y && pecl channel-update pecl.php.net
+
+RUN apt-get install -y --no-install-recommends $BUILD_EXT_LIBS \
+    && docker-php-ext-configure gd --with-jpeg --with-webp --with-freetype --with-avif \
+    && docker-php-ext-install bcmath gd exif pcntl intl zip pdo_mysql gmp opcache \
+    && pecl install redis-6.3.0 swoole-6.1.6 \
+    && docker-php-ext-enable redis swoole \
+    && apt-get remove -y $BUILD_EXT_LIBS \
+    && apt-get install -y --no-install-recommends $EXT_LIBS \ 
+    && apt-get autoremove -y \
+    && apt-get clean && rm -rf /var/lib/apt/lists/*
+
+# Tidak perlu digunakan Jika EXT_LIBS didisable
+#RUN apt-get update && apt-get install -y --no-install-recommends $EXT_LIBS \
+#    && apt-get clean && rm -rf /var/lib/apt/lists/*
+
+COPY --from=composer:latest /usr/bin/composer /usr/bin/composer
+
+CMD ["php", "-a"]

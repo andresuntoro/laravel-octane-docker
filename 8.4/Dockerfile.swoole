@@ -1,0 +1,18 @@
+FROM php:8.4.29-alpine
+
+ENV BUILD_EXT_LIBS="musl-dev libffi-dev libzip-dev libpng-dev icu-dev gmp-dev brotli-dev"
+ENV EXT_LIBS="libzip libpng icu gmp"
+
+RUN apk update && apk upgrade --no-cache && pecl channel-update pecl.php.net
+
+RUN apk add --no-cache --virtual builddeps $PHPIZE_DEPS $BUILD_EXT_LIBS && \
+	docker-php-ext-install bcmath gd exif pcntl intl zip pdo_mysql gmp opcache && \
+	pecl install redis-6.3.0 swoole-6.1.6  && \
+	docker-php-ext-enable redis swoole && \
+	apk del builddeps
+
+RUN apk add --no-cache $EXT_LIBS
+
+COPY --from=composer:latest /usr/bin/composer /usr/bin/composer
+
+CMD ["php", "-a"]
